@@ -1,0 +1,146 @@
+plugins {
+    id 'java'
+}
+
+repositories {
+    mavenLocal()
+    maven {
+        url = 'https://repo.runelite.net'
+        content {
+            includeGroupByRegex("net\\.runelite.*")
+        }
+    }
+    mavenCentral()
+}
+
+def runeLiteVersion = 'latest.release'
+// Local development launcher under src/test. Plugin Hub build=standard replaces this build file.
+def pluginMainClass = 'com.fairyringorganizer.FairyRingOrganizerPluginTest'
+
+dependencies {
+    compileOnly group: 'net.runelite', name: 'client', version: runeLiteVersion
+    compileOnly 'org.projectlombok:lombok:1.18.30'
+    annotationProcessor 'org.projectlombok:lombok:1.18.30'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation group: 'net.runelite', name: 'client', version: runeLiteVersion
+    testImplementation group: 'net.runelite', name: 'jshell', version: runeLiteVersion
+}
+
+group = 'com.fairyringorganizer'
+version = '0.5.92'
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release.set(11)
+}
+
+// IntelliJ/local development helper only; not part of the Plugin Hub standard build.
+tasks.register('run', JavaExec) {
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = pluginMainClass
+    jvmArgs '-ea'
+    args '--developer-mode', '--debug'
+}
+
+// Optional local all-in-one development artifact. Plugin Hub build=standard does not execute this task.
+tasks.register('shadowJar', Jar) {
+    dependsOn configurations.testRuntimeClasspath
+    manifest {
+        attributes('Main-Class': pluginMainClass, 'Multi-Release': true)
+    }
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from sourceSets.main.output
+    from sourceSets.test.output
+    from {
+        configurations.testRuntimeClasspath.collect { file ->
+            file.isDirectory() ? file : zipTree(file)
+        }
+    }
+    exclude 'META-INF/INDEX.LIST'
+    exclude 'META-INF/*.SF'
+    exclude 'META-INF/*.DSA'
+    exclude 'META-INF/*.RSA'
+    exclude '**/module-info.class'
+    group = BasePlugin.BUILD_GROUP
+    archiveClassifier.set('shadow')
+    archiveFileName.set("${rootProject.name}-${project.version}-all.jar")
+}
+
+// Local pre-submission checks. Plugin Hub uses build=standard and replaces this build file,
+// so these tasks exist only to catch repository/review issues before a commit is submitted.
+tasks.register('submissionAudit') {
+    group = 'verification'
+    description = 'Checks Plugin Hub metadata and source for common review blockers.'
+
+    doLast {
+        def problems = []
+        def propertiesFile = file('runelite-plugin.properties')
+        def pluginProperties = new Properties()
+        propertiesFile.withInputStream { pluginProperties.load(it) }
+
+        ['displayName', 'author', 'description', 'tags', 'plugins', 'build'].each { key ->
+            if (!pluginProperties.getProperty(key)?.trim()) {
+                problems << "runelite-plugin.properties is missing '${key}'"
+            }
+        }
+
+        if (pluginProperties.getProperty('author', '').matches('(?i).*(yourname|example|todo).*')) {
+            problems << 'runelite-plugin.properties still contains a placeholder author'
+        }
+        if (pluginProperties.getProperty('build') != 'standard') {
+            problems << "build must remain 'standard' for this plugin"
+        }
+        if (pluginProperties.getProperty('plugins') != 'com.fairyringorganizer.FairyRingOrganizerPlugin') {
+            problems << 'plugins metadata does not point at FairyRingOrganizerPlugin'
+        }
+
+        def forbiddenRuntimePatterns = [
+            'java.lang.reflect' : 'reflection',
+            'Class.forName(' : 'dynamic class loading',
+            'ProcessBuilder' : 'external process execution',
+            'Runtime.getRuntime(' : 'external/runtime process access',
+            'System.load(' : 'native library loading',
+            'System.loadLibrary(' : 'native library loading',
+            'java.net.' : 'direct network access',
+            'java.nio.file' : 'filesystem I/O',
+            'java.io.File' : 'filesystem I/O',
+            'Thread.sleep(' : 'blocking sleep',
+            'Executors.' : 'custom executor',
+            'ScheduledExecutor' : 'custom scheduler',
+            'System.out.' : 'stdout logging',
+            'printStackTrace(' : 'direct stack-trace output',
+            'TODO' : 'TODO marker',
+            'FIXME' : 'FIXME marker'
+        ]
+
+        fileTree('src/main/java') { include '**/*.java' }.each { sourceFile ->
+            def source = sourceFile.getText('UTF-8')
+            forbiddenRuntimePatterns.each { pattern, description ->
+                if (source.contains(pattern)) {
+                    problems << "${sourceFile}: contains ${description} (${pattern})"
+                }
+            }
+        }
+
+        fileTree('src') { include '**/*.class' }.each { classFile ->
+            problems << "compiled artifact found under src: ${classFile}"
+        }
+
+        if (!problems.isEmpty()) {
+            throw new GradleException('Submission audit failed:\n - ' + problems.join('\n - '))
+        }
+
+        logger.lifecycle('Submission audit passed.')
+    }
+}
+
+tasks.named('check') {
+    dependsOn 'submissionAudit'
+}
+
+tasks.register('reviewCheck') {
+    group = 'verification'
+    description = 'Runs unit tests and local Plugin Hub submission checks.'
+    dependsOn 'test', 'submissionAudit'
+}
